@@ -1,5 +1,6 @@
 let ingredientDatabase = [];
 let availableCategories = [];
+let allLoadedItems = [];
 let canViewCostPricing = false;
 
 let activeDropdownInput = null;
@@ -8,12 +9,60 @@ let activeDropdownIndex = -1;
 let draggedIngredientRow = null;
 
 let hasAnyUnsavedChanges = false;
+window.hasAnyUnsavedChanges = false;
 let modalInitialState = '';
 let originalBaseMargin = null;
 let originalCopiedName = '';
 let isRecipeSavedInModal = false;
+let pendingSsotTargets = [];
+let isSavingStock = false;
 
+const STOCK_LOCAL_STORAGE_KEY = 'cgs_ingredient_stocks';
 const cardInitialStates = new Map();
+
+function notifyUnsavedStateUpdated(message) {
+  window.hasAnyUnsavedChanges = Boolean(hasAnyUnsavedChanges);
+  if (typeof window.syncFixedWarningBanner === 'function') {
+    window.syncFixedWarningBanner(message);
+  }
+}
+
+function readLocalStockMap() {
+  try {
+    const raw = localStorage.getItem(STOCK_LOCAL_STORAGE_KEY);
+    if (!raw) return new Map();
+    const parsed = JSON.parse(raw);
+    const map = new Map();
+    if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed)) {
+        const key = String(k || '').trim().toLowerCase();
+        const bq = parseFloat(v?.bulk_qty) || 0;
+        const bc = parseFloat(v?.bulk_cost) || 0;
+        if (key && (bq > 0 || bc > 0)) {
+          map.set(key, { bulk_qty: bq, bulk_cost: bc });
+        }
+      }
+    }
+    return map;
+  } catch (_) {
+    return new Map();
+  }
+}
+
+function writeLocalStockMap(entries) {
+  try {
+    const obj = {};
+    for (const ing of entries) {
+      const key = String(ing?.name || '').trim().toLowerCase();
+      if (!key) continue;
+      obj[key] = {
+        bulk_qty: parseFloat(ing.bulk_qty) || 0,
+        bulk_cost: parseFloat(ing.bulk_cost) || 0
+      };
+    }
+    localStorage.setItem(STOCK_LOCAL_STORAGE_KEY, JSON.stringify(obj));
+  } catch (_) {}
+}
 
 function toCamelCase(str) {
   if (!str) return '';
@@ -167,10 +216,12 @@ window.addEventListener('beforeunload', function (e) {
 
 window.addEventListener('scroll', function () {
   if (activeDropdownInput) positionFloatingDropdown(activeDropdownInput);
+  notifyUnsavedStateUpdated();
 }, true);
 
 window.addEventListener('resize', function () {
   if (activeDropdownInput) positionFloatingDropdown(activeDropdownInput);
+  notifyUnsavedStateUpdated();
 });
 
 document.addEventListener('click', function (e) {
@@ -212,6 +263,40 @@ function filterRecipes() {
   });
 }
 
+function highlightAndFocusRecipeCard(itemId, recipeName = '') {
+  const cards = Array.from(document.querySelectorAll('.cgs-cost-card'));
+  let targetCard = itemId
+    ? cards.find(c => String(c.getAttribute('data-item-id') || '') === String(itemId))
+    : null;
+
+  if (!targetCard && recipeName) {
+    const targetLower = String(recipeName).trim().toLowerCase();
+    targetCard = cards.find(c =>
+      (c.getAttribute('data-recipe-name') || '').trim().toLowerCase() === targetLower
+    );
+  }
+
+  if (!targetCard) return;
+
+  targetCard.style.display = 'block';
+  document.querySelectorAll('.cgs-cost-card.cgs-card-highlight').forEach(c => {
+    c.classList.remove('cgs-card-highlight');
+  });
+
+  targetCard.classList.add('cgs-card-highlight');
+  targetCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+
+  const titleEl = targetCard.querySelector('.cgs-recipe-title');
+  if (titleEl) {
+    titleEl.setAttribute('tabindex', '-1');
+    titleEl.focus({ preventScroll: true });
+  }
+
+  setTimeout(() => {
+    targetCard.classList.remove('cgs-card-highlight');
+  }, 4200);
+}
+
 function roundUpFriendly(val) {
   return Math.ceil(val / 5) * 5;
 }
@@ -224,6 +309,32 @@ function getEffectiveMarginPct() {
     return Number(originalBaseMargin);
   }
   return null;
+}
+
+function calculatePriceFromCost(totalRecipeCost, customMarginNum = null) {
+  const activeMargin = getEffectiveMarginPct();
+  const hasMargin = activeMargin !== null && activeMargin > 0 && activeMargin < 100;
+  const basePrice = (totalRecipeCost > 0 && hasMargin)
+    ? roundUpFriendly(totalRecipeCost / (1 - activeMargin / 100))
+    : 0;
+
+  const hasValidCustomMargin = customMarginNum !== null && !isNaN(customMarginNum) && customMarginNum > 0 && customMarginNum < 100;
+  const customPrice = (hasValidCustomMargin && totalRecipeCost > 0)
+    ? roundUpFriendly(totalRecipeCost / (1 - customMarginNum / 100))
+    : 0;
+
+  const useCustom = customPrice > basePrice;
+  const finalPrice = useCustom ? customPrice : basePrice;
+
+  return {
+    totalRecipeCost: Number(totalRecipeCost.toFixed(2)),
+    hasMargin,
+    basePrice,
+    customMargin: hasValidCustomMargin ? customMarginNum : null,
+    customPrice,
+    useCustom,
+    finalPrice
+  };
 }
 
 function computeCardPricing(card) {
@@ -251,33 +362,11 @@ function computeCardPricing(card) {
     totalRecipeCost += rowTotal;
   });
 
-  const activeMargin = getEffectiveMarginPct();
-  const hasMargin = activeMargin !== null && activeMargin > 0 && activeMargin < 100;
-  const basePrice = (totalRecipeCost > 0 && hasMargin)
-    ? roundUpFriendly(totalRecipeCost / (1 - activeMargin / 100))
-    : 0;
-
   const marginInput = card.querySelector('.custom-margin-input');
   const rawMarginStr = marginInput ? String(marginInput.value || '').trim() : '';
   const customMarginNum = rawMarginStr !== '' ? parseFloat(rawMarginStr) : null;
-  const hasValidCustomMargin = customMarginNum !== null && !isNaN(customMarginNum) && customMarginNum > 0 && customMarginNum < 100;
 
-  const customPrice = (hasValidCustomMargin && totalRecipeCost > 0)
-    ? roundUpFriendly(totalRecipeCost / (1 - customMarginNum / 100))
-    : 0;
-
-  const useCustom = customPrice > basePrice;
-  const finalPrice = useCustom ? customPrice : basePrice;
-
-  return {
-    totalRecipeCost: Number(totalRecipeCost.toFixed(2)),
-    hasMargin,
-    basePrice,
-    customMargin: hasValidCustomMargin ? customMarginNum : null,
-    customPrice,
-    useCustom,
-    finalPrice
-  };
+  return calculatePriceFromCost(totalRecipeCost, customMarginNum);
 }
 
 function updateCardVisuals(card) {
@@ -319,30 +408,6 @@ function calculateAll() {
   document.querySelectorAll('.cgs-cost-card').forEach(card => updateCardVisuals(card));
 }
 
-async function syncStaleZeroPricingToDb(card, dbItem) {
-  if (!canViewCostPricing || typeof supabaseClient === 'undefined' || !dbItem?.id) return;
-  const pricing = computeCardPricing(card);
-  if (pricing.totalRecipeCost <= 0 || pricing.finalPrice <= 0) return;
-
-  const dbMargin = Number(dbItem.custom_margin);
-  const dbDisplay = Number(dbItem.display_price) || 0;
-  const dbCost = Number(dbItem.total_cost) || 0;
-
-  const needsMarginFix = dbMargin === 0;
-  const needsPriceFix = dbDisplay <= 0 || dbCost <= 0;
-  if (!needsMarginFix && !needsPriceFix) return;
-
-  const patch = {
-    total_cost: pricing.totalRecipeCost,
-    base_price: pricing.basePrice,
-    display_price: pricing.finalPrice,
-    updated_at: new Date().toISOString()
-  };
-  if (needsMarginFix) patch.custom_margin = null;
-
-  await supabaseClient.from('items').update(patch).eq('id', dbItem.id);
-}
-
 function captureCardState(card) {
   const inputs = card.querySelectorAll('input:not(#menuSearch):not(#baseMarginInput)');
   const stateValues = {};
@@ -381,70 +446,44 @@ function hasCardStateChanged(card) {
   return changed;
 }
 
-async function syncIngredientsImmediateToItem(card) {
-  if (typeof supabaseClient === 'undefined' || !canViewCostPricing) return;
-  const itemId = card.getAttribute('data-item-id');
-  if (!itemId || itemId.startsWith('temp_')) return;
-
-  const statusEl = card.querySelector('.cgs-sync-status');
-  const pricing = computeCardPricing(card);
-  const ingredientsJson = [];
-
-  card.querySelectorAll('.ingredient-tbody tr').forEach(row => {
-    const ingName = (row.querySelector('.ing-name-input')?.value || '').trim();
-    const usedQty = parseFloat(row.querySelector('.ing-serving-qty')?.value) || 0;
-    const bulkQty = parseFloat(row.querySelector('.ing-bulk-qty')?.value) || 0;
-    const bulkCost = parseFloat(row.querySelector('.ing-bulk-cost')?.value) || 0;
-    const rowTotal = parseFloat(row.querySelector('.ing-total-cost')?.innerText) || 0;
-    if (ingName) {
-      ingredientsJson.push({ name: ingName, used_qty: usedQty, bulk_qty: bulkQty, bulk_cost: bulkCost, total_cost: rowTotal });
-    }
-  });
-
-  if (statusEl) statusEl.textContent = 'Syncing cost & price...';
-  const { error } = await supabaseClient
-    .from('items')
-    .update({
-      ingredients_json: ingredientsJson,
-      total_cost: pricing.totalRecipeCost,
-      base_price: pricing.basePrice,
-      display_price: pricing.finalPrice,
-      updated_at: new Date().toISOString()
-    })
-    .eq('id', itemId);
-
-  if (statusEl) {
-    statusEl.textContent = error
-      ? 'Sync error'
-      : `Synced (Cost ₹${pricing.totalRecipeCost.toFixed(2)} • Price ₹${pricing.finalPrice})`;
-  }
-}
-
 function markUnsaved(element) {
   const card = element.closest('.cgs-cost-card');
   if (card) {
     const indicator = card.querySelector('.unsaved-indicator');
     if (indicator) indicator.style.display = hasCardStateChanged(card) ? 'inline-flex' : 'none';
     updateCardVisuals(card);
-    if (element.closest('.ingredient-tbody') && card.querySelector('.edit-recipe-btn')?.classList.contains('editing')) {
-      syncIngredientsImmediateToItem(card);
-    }
   }
   updateGlobalUnsavedState();
 }
 
 function updateGlobalUnsavedState() {
   let remaining = false;
+  let dirtyCardTitle = '';
   document.querySelectorAll('.cgs-cost-card .unsaved-indicator').forEach(ind => {
-    if (ind.style.display === 'inline-flex') remaining = true;
+    if (ind.style.display === 'inline-flex') {
+      remaining = true;
+      if (!dirtyCardTitle) {
+        dirtyCardTitle = ind.closest('.cgs-cost-card')?.querySelector('.cgs-recipe-title')?.textContent?.trim() || '';
+      }
+    }
   });
 
+  let marginChanged = false;
   if (canViewCostPricing) {
     const val = parseInt(document.getElementById('baseMarginInput')?.value.trim() || '', 10);
-    if (!isNaN(val) && val !== originalBaseMargin) remaining = true;
+    if (!isNaN(val) && val !== originalBaseMargin) {
+      remaining = true;
+      marginChanged = true;
+    }
   }
 
   hasAnyUnsavedChanges = remaining;
+  const msg = dirtyCardTitle
+    ? `● Unsaved changes in "${dirtyCardTitle}" — save before leaving`
+    : marginChanged
+      ? '● Unsaved Base Margin changes — click Save to apply'
+      : '● You have unsaved changes';
+  notifyUnsavedStateUpdated(msg);
 }
 
 function handleBaseMarginInput(input) {
@@ -530,8 +569,12 @@ function printRecipeCard(btn) {
 }
 
 function setCardEditingState(card, nowEditing) {
-  card.querySelectorAll('input:not(#menuSearch):not(#baseMarginInput):not(.hide-costs-print-chk)').forEach(input => {
+  card.querySelectorAll('input:not(#menuSearch):not(#baseMarginInput):not(.hide-costs-print-chk):not(.cgs-ssot-locked)').forEach(input => {
     input.disabled = !nowEditing;
+  });
+  card.querySelectorAll('.cgs-ssot-locked').forEach(input => {
+    input.disabled = true;
+    input.title = 'Managed via 📦 Manage Ingredients & Bulk Stock (SSOT)';
   });
   card.querySelectorAll('.row-del-btn, .prep-fmt-btn, .prep-photo-btn, .prep-photo-clear-btn').forEach(b => {
     b.disabled = !nowEditing;
@@ -568,10 +611,18 @@ async function toggleEditRecipe(btn) {
   if (nowEditing) {
     btn.innerHTML = '💾';
     btn.title = 'Save Recipe';
-    btn.style.color = '#7ac074';
+    btn.style.color = '#8fd18a';
   } else {
     hideFloatingDropdown();
-    await saveRecipeToSupabase(card);
+    const saved = await saveRecipeToSupabase(card);
+    if (!saved) {
+      btn.classList.add('editing');
+      setCardEditingState(card, true);
+      btn.innerHTML = '💾';
+      btn.title = 'Save Recipe';
+      btn.style.color = '#8fd18a';
+      return;
+    }
     btn.innerHTML = '✏️';
     btn.title = 'Edit Recipe';
     btn.style.color = '';
@@ -635,20 +686,24 @@ async function saveBaseMargin() {
       .from('app_settings')
       .upsert([{ id: 1, base_margin: newMargin, updated_at: new Date().toISOString() }], { onConflict: 'id' });
 
+    const itemUpdates = [];
     for (const card of document.querySelectorAll('.cgs-cost-card')) {
       updateCardVisuals(card);
       const itemId = card.getAttribute('data-item-id');
       if (!itemId || itemId.startsWith('temp_')) continue;
       const pricing = computeCardPricing(card);
-      await supabaseClient
-        .from('items')
-        .update({
-          base_price: pricing.basePrice,
-          display_price: pricing.finalPrice,
-          updated_at: new Date().toISOString()
-        })
-        .eq('id', itemId);
+      itemUpdates.push(
+        supabaseClient
+          .from('items')
+          .update({
+            base_price: pricing.basePrice,
+            display_price: pricing.finalPrice,
+            updated_at: new Date().toISOString()
+          })
+          .eq('id', itemId)
+      );
     }
+    if (itemUpdates.length > 0) await Promise.all(itemUpdates);
   }
 
   calculateAll();
@@ -674,10 +729,14 @@ function collectRecipePayload(card, recipeName) {
   const ingredientsJson = [];
   card.querySelectorAll('.ingredient-tbody tr').forEach(row => {
     const ingName = (row.querySelector('.ing-name-input')?.value || '').trim();
+    const ingKey = ingName.toLowerCase();
+    const dbIng = ingredientDatabase.find(i => i.name === ingKey);
     const usedQty = parseFloat(row.querySelector('.ing-serving-qty')?.value) || 0;
-    const bulkQty = parseFloat(row.querySelector('.ing-bulk-qty')?.value) || 0;
-    const bulkCost = parseFloat(row.querySelector('.ing-bulk-cost')?.value) || 0;
-    const rowTotal = parseFloat(row.querySelector('.ing-total-cost')?.innerText) || 0;
+    const bulkQty = dbIng ? (parseFloat(dbIng.bulk_qty) || 0) : (parseFloat(row.querySelector('.ing-bulk-qty')?.value) || 0);
+    const bulkCost = dbIng ? (parseFloat(dbIng.bulk_cost) || 0) : (parseFloat(row.querySelector('.ing-bulk-cost')?.value) || 0);
+    const rowTotal = (bulkQty > 0 && bulkCost > 0 && usedQty > 0)
+      ? Number(((bulkCost / bulkQty) * usedQty).toFixed(2))
+      : 0;
 
     if (ingName) {
       const entry = { name: ingName, used_qty: usedQty };
@@ -719,12 +778,85 @@ function collectRecipePayload(card, recipeName) {
   return payload;
 }
 
+function applyCascadeIngredientUpdatesToLoadedItems(currentItemId, changedIngredientMap) {
+  for (const item of allLoadedItems) {
+    if (!item?.id || item.id === currentItemId) continue;
+    let list = item.ingredients_json;
+    if (typeof list === 'string') {
+      try { list = JSON.parse(list); } catch (_) { list = []; }
+    }
+    if (!Array.isArray(list)) continue;
+
+    let itemChanged = false;
+    let newTotalCost = 0;
+
+    const updatedList = list.map(ing => {
+      const key = String(ing?.name || '').trim().toLowerCase();
+      const usedQty = parseFloat(ing?.used_qty) || 0;
+      let bulkQty = parseFloat(ing?.bulk_qty) || 0;
+      let bulkCost = parseFloat(ing?.bulk_cost) || 0;
+
+      if (key && changedIngredientMap.has(key)) {
+        const latestRate = changedIngredientMap.get(key);
+        bulkQty = latestRate.bulk_qty;
+        bulkCost = latestRate.bulk_cost;
+        itemChanged = true;
+      }
+
+      const rowTotal = (bulkQty > 0 && bulkCost > 0 && usedQty > 0)
+        ? Number(((bulkCost / bulkQty) * usedQty).toFixed(2))
+        : 0;
+      newTotalCost += rowTotal;
+
+      return {
+        ...ing,
+        used_qty: usedQty,
+        bulk_qty: bulkQty,
+        bulk_cost: bulkCost,
+        total_cost: rowTotal
+      };
+    });
+
+    if (itemChanged) {
+      const roundedCost = Number(newTotalCost.toFixed(2));
+      const marginVal = (item.custom_margin !== null && item.custom_margin !== undefined && Number(item.custom_margin) > 0)
+        ? Number(item.custom_margin)
+        : null;
+      const pricing = calculatePriceFromCost(roundedCost, marginVal);
+
+      item.ingredients_json = updatedList;
+      item.total_cost = roundedCost;
+      item.base_price = pricing.basePrice;
+      item.display_price = pricing.finalPrice;
+      item.updated_at = new Date().toISOString();
+    }
+  }
+}
+
+async function persistAffectedItemsToSupabase(affectedItems) {
+  if (!Array.isArray(affectedItems) || affectedItems.length === 0) return;
+  await Promise.all(
+    affectedItems.map(item =>
+      supabaseClient
+        .from('items')
+        .update({
+          ingredients_json: item.ingredients_json,
+          total_cost: item.total_cost,
+          base_price: item.base_price,
+          display_price: item.display_price,
+          updated_at: item.updated_at
+        })
+        .eq('id', item.id)
+    )
+  );
+}
+
 async function saveRecipeToSupabase(target) {
-  if (typeof supabaseClient === 'undefined') return;
+  if (typeof supabaseClient === 'undefined') return false;
   const card = target instanceof Element
     ? (target.classList.contains('cgs-cost-card') ? target : target.closest('.cgs-cost-card'))
     : null;
-  if (!card) return;
+  if (!card) return false;
 
   const itemId = card.getAttribute('data-item-id');
   const isTemporary = !itemId || itemId.startsWith('temp_');
@@ -732,7 +864,7 @@ async function saveRecipeToSupabase(target) {
 
   if (!recipeName) {
     alert('Recipe name cannot be empty.');
-    return;
+    return false;
   }
 
   let nameExists = false;
@@ -745,8 +877,11 @@ async function saveRecipeToSupabase(target) {
 
   if (nameExists) {
     alert(`A recipe with the name "${recipeName}" already exists!`);
-    return;
+    return false;
   }
+
+  const statusEl = card.querySelector('.cgs-sync-status');
+  if (statusEl) statusEl.textContent = 'Saving...';
 
   const payload = collectRecipePayload(card, recipeName);
   let error = null;
@@ -757,17 +892,32 @@ async function saveRecipeToSupabase(target) {
     error = res.error;
     savedData = res.data;
   } else {
-    const res = await supabaseClient.from('items').update(payload).eq('id', itemId);
+    const res = await supabaseClient.from('items').update(payload).eq('id', itemId).select();
     error = res.error;
+    savedData = res.data;
   }
 
   if (error) {
+    if (statusEl) statusEl.textContent = 'Save error';
     alert('Failed to save recipe changes: ' + error.message);
-    return;
+    return false;
   }
 
+  const resolvedId = isTemporary ? (savedData?.[0]?.id || itemId) : itemId;
   if (isTemporary && savedData?.[0]?.id) {
     card.setAttribute('data-item-id', savedData[0].id);
+  }
+
+  const existingIdx = allLoadedItems.findIndex(i => i.id === resolvedId);
+  const updatedItemRecord = {
+    ...(existingIdx >= 0 ? allLoadedItems[existingIdx] : {}),
+    ...payload,
+    id: resolvedId
+  };
+  if (existingIdx >= 0) {
+    allLoadedItems[existingIdx] = updatedItemRecord;
+  } else if (resolvedId) {
+    allLoadedItems.push(updatedItemRecord);
   }
 
   const marginInput = card.querySelector('.custom-margin-input');
@@ -777,7 +927,16 @@ async function saveRecipeToSupabase(target) {
   card.classList.remove('unsaved');
   clearUnsaved(card);
   updateCardVisuals(card);
+  captureCardState(card);
+
+  if (statusEl && canViewCostPricing) {
+    statusEl.textContent = `Saved (Cost ₹${(payload.total_cost || 0).toFixed(2)} • Price ₹${payload.display_price || 0})`;
+  } else if (statusEl) {
+    statusEl.textContent = 'Saved';
+  }
+
   alert('Recipe saved successfully!');
+  return true;
 }
 
 function cancelEditRecipe(btn) {
@@ -848,38 +1007,56 @@ function closePhotoModal() {
   document.getElementById('photoModal').style.display = 'none';
 }
 
-async function loadIngredientsMaster() {
+async function loadIngredientsMaster(itemsList = []) {
   if (typeof supabaseClient === 'undefined') return;
   const { data, error } = await supabaseClient
     .from('ingredients')
-    .select('name')
+    .select('name, bulk_qty, bulk_cost')
     .order('name', { ascending: true });
 
-  let storedStocks = {};
-  try {
-    storedStocks = JSON.parse(localStorage.getItem('cgs_ingredient_stocks') || '{}');
-  } catch (_) {}
+  const latestFromItems = new Map();
+  if (Array.isArray(itemsList)) {
+    for (const item of itemsList) {
+      let list = item?.ingredients_json;
+      if (typeof list === 'string') {
+        try { list = JSON.parse(list); } catch (_) { list = []; }
+      }
+      if (!Array.isArray(list)) continue;
+      for (const ing of list) {
+        const key = String(ing?.name || '').trim().toLowerCase();
+        const bq = parseFloat(ing?.bulk_qty);
+        const bc = parseFloat(ing?.bulk_cost);
+        if (key && !isNaN(bq) && bq > 0 && !isNaN(bc) && bc > 0) {
+          latestFromItems.set(key, { bulk_qty: bq, bulk_cost: bc });
+        }
+      }
+    }
+  }
 
-  if (!error && data) {
-    ingredientDatabase = data.map(item => {
-      const name = item.name.toLowerCase();
-      const stock = storedStocks[name] || { bulk_qty: 1000, bulk_cost: 100 };
+  const localStockMap = readLocalStockMap();
+
+  if (!error && Array.isArray(data)) {
+    ingredientDatabase = data.map(row => {
+      const name = String(row.name || '').trim().toLowerCase();
+      const dbQty = parseFloat(row.bulk_qty) || 0;
+      const dbCost = parseFloat(row.bulk_cost) || 0;
+      const fromItem = latestFromItems.get(name);
+      const fromLocal = localStockMap.get(name);
+
+      const resolvedQty = dbQty > 0 ? dbQty : (fromLocal?.bulk_qty ?? fromItem?.bulk_qty ?? 0);
+      const resolvedCost = dbCost > 0 ? dbCost : (fromLocal?.bulk_cost ?? fromItem?.bulk_cost ?? 0);
+
       return {
         name,
-        bulk_qty: canViewCostPricing ? stock.bulk_qty : 0,
-        bulk_cost: canViewCostPricing ? stock.bulk_cost : 0
+        bulk_qty: canViewCostPricing ? resolvedQty : 0,
+        bulk_cost: canViewCostPricing ? resolvedCost : 0
       };
     });
-  }
-}
 
-function saveStockToLocalStorage() {
-  if (!canViewCostPricing) return;
-  const stocks = {};
-  ingredientDatabase.forEach(ing => {
-    stocks[ing.name] = { bulk_qty: ing.bulk_qty, bulk_cost: ing.bulk_cost };
-  });
-  localStorage.setItem('cgs_ingredient_stocks', JSON.stringify(stocks));
+    if (canViewCostPricing) {
+      writeLocalStockMap(ingredientDatabase);
+    }
+  }
 }
 
 function isIngredientAlreadyInRecipe(card, ingredientLower, excludeInput = null) {
@@ -892,11 +1069,27 @@ function isIngredientAlreadyInRecipe(card, ingredientLower, excludeInput = null)
   return false;
 }
 
-async function addIngredientToDatabase(inputElement, ingredientName) {
-  const nameFormatted = ingredientName.trim().toLowerCase();
+function applySsotIngredientToRow(row, ingObj) {
+  if (!row || !ingObj) return;
+  const nameInput = row.querySelector('.ing-name-input');
+  const bulkQtyInput = row.querySelector('.ing-bulk-qty');
+  const bulkCostInput = row.querySelector('.ing-bulk-cost');
+  const delBtn = row.querySelector('.ing-delete-db-btn');
+
+  if (nameInput) nameInput.value = toCamelCase(ingObj.name);
+  if (delBtn) delBtn.style.display = 'block';
+  if (canViewCostPricing) {
+    if (bulkQtyInput) bulkQtyInput.value = ingObj.bulk_qty > 0 ? ingObj.bulk_qty : '';
+    if (bulkCostInput) bulkCostInput.value = ingObj.bulk_cost > 0 ? ingObj.bulk_cost : '';
+  }
+}
+
+async function promptNewIngredientSsot(inputElement, rawName) {
+  const nameFormatted = String(rawName || '').trim().toLowerCase();
   if (!nameFormatted) return;
 
   const card = inputElement.closest('.cgs-cost-card');
+  const row = inputElement.closest('tr');
   if (isIngredientAlreadyInRecipe(card, nameFormatted, inputElement)) {
     alert(`"${toCamelCase(nameFormatted)}" is already added to this recipe.`);
     inputElement.value = '';
@@ -904,31 +1097,33 @@ async function addIngredientToDatabase(inputElement, ingredientName) {
     return;
   }
 
-  const existingMaster = ingredientDatabase.find(i => i.name === nameFormatted);
-  if (typeof supabaseClient !== 'undefined') {
-    const { error } = await supabaseClient.from('ingredients').upsert([{ name: nameFormatted }], { onConflict: 'name' });
-    if (error) {
-      alert('Failed to save ingredient: ' + error.message);
-      return;
-    }
-  }
-
-  if (!ingredientDatabase.some(i => i.name === nameFormatted)) {
-    ingredientDatabase.push({
-      name: nameFormatted,
-      bulk_qty: canViewCostPricing ? (existingMaster?.bulk_qty ?? 1000) : 0,
-      bulk_cost: canViewCostPricing ? (existingMaster?.bulk_cost ?? 100) : 0
-    });
-    saveStockToLocalStorage();
-  }
-
-  inputElement.value = toCamelCase(nameFormatted);
-  const delBtn = inputElement.closest('.autocomplete-wrapper')?.querySelector('.ing-delete-db-btn');
-  if (delBtn) delBtn.style.display = 'block';
-
   hideFloatingDropdown();
-  markUnsaved(inputElement);
-  await loadIngredientsMaster();
+
+  if (!canViewCostPricing) {
+    if (typeof supabaseClient !== 'undefined') {
+      const { error } = await supabaseClient
+        .from('ingredients')
+        .upsert([{ name: nameFormatted, bulk_qty: 0, bulk_cost: 0 }], { onConflict: 'name' });
+      if (error) {
+        alert('Failed to save ingredient: ' + error.message);
+        return;
+      }
+    }
+    if (!ingredientDatabase.some(i => i.name === nameFormatted)) {
+      ingredientDatabase.push({ name: nameFormatted, bulk_qty: 0, bulk_cost: 0 });
+    }
+    applySsotIngredientToRow(row, { name: nameFormatted, bulk_qty: 0, bulk_cost: 0 });
+    markUnsaved(inputElement);
+    return;
+  }
+
+  pendingSsotTargets = pendingSsotTargets.filter(t => t.row !== row);
+  pendingSsotTargets.push({
+    ingredientName: nameFormatted,
+    inputElement,
+    row
+  });
+  openIngredientStockModal({ prefillIngredientName: nameFormatted });
 }
 
 function selectIngredientMatch(inputElement, matchObj) {
@@ -940,17 +1135,8 @@ function selectIngredientMatch(inputElement, matchObj) {
     return;
   }
 
-  const deleteDbBtn = inputElement.closest('.autocomplete-wrapper')?.querySelector('.ing-delete-db-btn');
-  inputElement.value = toCamelCase(matchObj.name);
-  if (deleteDbBtn) deleteDbBtn.style.display = 'block';
-
-  if (canViewCostPricing) {
-    const row = inputElement.closest('tr');
-    const bq = row?.querySelector('.ing-bulk-qty');
-    const bc = row?.querySelector('.ing-bulk-cost');
-    if (bq) bq.value = matchObj.bulk_qty;
-    if (bc) bc.value = matchObj.bulk_cost;
-  }
+  const row = inputElement.closest('tr');
+  applySsotIngredientToRow(row, matchObj);
 
   hideFloatingDropdown();
   markUnsaved(inputElement);
@@ -979,9 +1165,9 @@ function renderFloatingDropdown(inputElement, matches, selectedIdx = -1, newIngr
   if (hasAddOption) {
     const addDiv = document.createElement('div');
     addDiv.className = 'autocomplete-add-option';
-    addDiv.textContent = `+ Add "${toCamelCase(newIngredientQuery)}" (Press Enter or Click)`;
+    addDiv.textContent = `+ Add "${toCamelCase(newIngredientQuery)}" to SSOT Stock`;
     addDiv.onmousedown = e => e.preventDefault();
-    addDiv.onclick = () => addIngredientToDatabase(inputElement, newIngredientQuery);
+    addDiv.onclick = () => promptNewIngredientSsot(inputElement, newIngredientQuery);
     dd.appendChild(addDiv);
   }
 
@@ -1014,11 +1200,7 @@ function handleAutocomplete(inputElement) {
   if (deleteDbBtn) deleteDbBtn.style.display = matchedIng ? 'block' : 'none';
 
   if (matchedIng && canViewCostPricing) {
-    const row = inputElement.closest('tr');
-    const bq = row.querySelector('.ing-bulk-qty');
-    const bc = row.querySelector('.ing-bulk-cost');
-    if (bq) bq.value = matchedIng.bulk_qty;
-    if (bc) bc.value = matchedIng.bulk_cost;
+    applySsotIngredientToRow(inputElement.closest('tr'), matchedIng);
   }
 
   const matches = query.length === 0
@@ -1035,7 +1217,10 @@ function handleBlur(inputElement) {
 
   setTimeout(() => {
     const activeEl = document.activeElement;
-    if (activeEl && activeEl.closest('#floatingIngDropdown')) {
+    if (
+      (activeEl && activeEl.closest('#floatingIngDropdown')) ||
+      document.getElementById('ingredientStockModal')?.style.display === 'flex'
+    ) {
       return;
     }
     if (activeDropdownInput === inputElement) hideFloatingDropdown();
@@ -1051,16 +1236,10 @@ function handleBlur(inputElement) {
 
     const matchedDbItem = ingredientDatabase.find(item => item.name === val);
     if (matchedDbItem) {
-      inputElement.value = toCamelCase(matchedDbItem.name);
       if (deleteDbBtn) deleteDbBtn.style.display = 'block';
-      if (canViewCostPricing) {
-        const row = inputElement.closest('tr');
-        const bq = row?.querySelector('.ing-bulk-qty');
-        const bc = row?.querySelector('.ing-bulk-cost');
-        if (bq) bq.value = matchedDbItem.bulk_qty;
-        if (bc) bc.value = matchedDbItem.bulk_cost;
-        calculateAll();
-      }
+      applySsotIngredientToRow(inputElement.closest('tr'), matchedDbItem);
+      markUnsaved(inputElement);
+      calculateAll();
       return;
     }
 
@@ -1070,7 +1249,7 @@ function handleBlur(inputElement) {
       return;
     }
 
-    addIngredientToDatabase(inputElement, val);
+    promptNewIngredientSsot(inputElement, val);
   }, 180);
 }
 
@@ -1122,9 +1301,7 @@ function handleKeyNavigation(event, inputElement) {
 
       if (event.key === 'Enter') {
         event.preventDefault();
-        addIngredientToDatabase(inputElement, val);
-        hideFloatingDropdown();
-        calculateAll();
+        promptNewIngredientSsot(inputElement, val);
       }
     }
   } else if (event.key === 'Escape' && isOpen) {
@@ -1149,7 +1326,7 @@ async function confirmDeleteFromDatabase(btn) {
   }
 
   ingredientDatabase = ingredientDatabase.filter(item => item.name !== ingredientName);
-  saveStockToLocalStorage();
+  writeLocalStockMap(ingredientDatabase);
   btn.style.display = 'none';
   input.value = '';
   markUnsaved(input);
@@ -1200,9 +1377,6 @@ function handleIngredientDrop(event, targetRow) {
   if (card) {
     markUnsaved(targetRow);
     calculateAll();
-    if (card.querySelector('.edit-recipe-btn')?.classList.contains('editing')) {
-      syncIngredientsImmediateToItem(card);
-    }
   }
 }
 
@@ -1214,14 +1388,26 @@ function handleIngredientDragEnd(row) {
 
 function buildIngredientRowHtml(ing = {}, disabledAttr = 'disabled') {
   const ingName = toCamelCase(ing.name || '');
-  const usedQty = ing.used_qty !== undefined ? ing.used_qty : '';
-  const bulkQty = canViewCostPricing && ing.bulk_qty !== undefined ? ing.bulk_qty : '';
-  const bulkCost = canViewCostPricing && ing.bulk_cost !== undefined ? ing.bulk_cost : '';
-  const rowTotal = canViewCostPricing && ing.total_cost !== undefined ? Number(ing.total_cost).toFixed(2) : '0.00';
+  const ingKey = (ing.name || '').trim().toLowerCase();
+  const dbIng = ingredientDatabase.find(i => i.name === ingKey);
+
+  const usedQty = ing.used_qty !== undefined && ing.used_qty !== null ? ing.used_qty : '';
+  const rawBulkQty = dbIng ? dbIng.bulk_qty : ing.bulk_qty;
+  const rawBulkCost = dbIng ? dbIng.bulk_cost : ing.bulk_cost;
+  const bulkQty = canViewCostPricing && rawBulkQty !== undefined && rawBulkQty !== null && parseFloat(rawBulkQty) > 0 ? rawBulkQty : '';
+  const bulkCost = canViewCostPricing && rawBulkCost !== undefined && rawBulkCost !== null && parseFloat(rawBulkCost) > 0 ? rawBulkCost : '';
+
+  const parsedUsed = parseFloat(usedQty) || 0;
+  const parsedBulkQty = parseFloat(bulkQty) || 0;
+  const parsedBulkCost = parseFloat(bulkCost) || 0;
+  const computedRowTotal = (parsedBulkQty > 0 && parsedBulkCost > 0 && parsedUsed > 0)
+    ? (parsedBulkCost / parsedBulkQty) * parsedUsed
+    : (parseFloat(ing.total_cost) || 0);
+  const rowTotal = canViewCostPricing ? computedRowTotal.toFixed(2) : '0.00';
 
   const costCellsHtml = canViewCostPricing ? `
-    <td class="cost-only"><input type="number" class="cgs-table-input ing-bulk-qty" value="${bulkQty}" placeholder="0" ${disabledAttr} oninput="markUnsaved(this); calculateAll()"></td>
-    <td class="cost-only"><input type="number" step="0.01" class="cgs-table-input ing-bulk-cost" value="${bulkCost}" placeholder="0.00" ${disabledAttr} oninput="markUnsaved(this); calculateAll()"></td>
+    <td class="cost-only"><input type="number" class="cgs-table-input ing-bulk-qty cgs-ssot-locked" value="${bulkQty}" placeholder="SSOT" disabled title="Managed via 📦 Manage Ingredients & Bulk Stock (SSOT)"></td>
+    <td class="cost-only"><input type="number" step="0.01" class="cgs-table-input ing-bulk-cost cgs-ssot-locked" value="${bulkCost}" placeholder="SSOT" disabled title="Managed via 📦 Manage Ingredients & Bulk Stock (SSOT)"></td>
     <td class="ing-total-cost cost-only">${rowTotal}</td>
   ` : '';
 
@@ -1260,13 +1446,11 @@ function addIngredientRow(button) {
 
   markUnsaved(button);
   calculateAll();
-  if (isEditing) syncIngredientsImmediateToItem(card);
 }
 
 function removeRow(btn) {
   const row = btn.closest('tr');
   const tbody = row.closest('.ingredient-tbody');
-  const card = btn.closest('.cgs-cost-card');
   const ingredientName = toCamelCase((row.querySelector('.ing-name-input')?.value || '').trim());
 
   if (tbody.rows.length <= 1) {
@@ -1278,15 +1462,25 @@ function removeRow(btn) {
     row.remove();
     markUnsaved(btn);
     calculateAll();
-    if (card?.querySelector('.edit-recipe-btn')?.classList.contains('editing')) {
-      syncIngredientsImmediateToItem(card);
-    }
   }
+}
+
+function getAddItemSnapshot() {
+  return {
+    name: (document.getElementById('newItemName')?.value || '').trim(),
+    categoryId: document.getElementById('newItemCategory')?.value || '',
+    qty: (document.getElementById('newItemQty')?.value || '').trim(),
+    desc: (document.getElementById('newItemDesc')?.value || '').trim(),
+    prep1: getWysiwygPlainText(document.getElementById('newItemPrep1')),
+    prep2: getWysiwygPlainText(document.getElementById('newItemPrep2')),
+    prep3: getWysiwygPlainText(document.getElementById('newItemPrep3'))
+  };
 }
 
 function openAddNewItemModal() {
   const modal = document.getElementById('addItemModal');
   const body = document.getElementById('addItemModalBody');
+  const saveBtn = document.getElementById('saveNewItemBtn');
   if (!modal || !body) return;
 
   const catOptions = availableCategories.length > 0
@@ -1324,7 +1518,21 @@ function openAddNewItemModal() {
     </div>
   `;
 
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.style.cursor = 'not-allowed';
+    saveBtn.style.opacity = '0.4';
+  }
+
   modal.style.display = 'flex';
+  refreshWysiwygEditors(body);
+
+  if (typeof window.initAddItemDirtyGuard === 'function') {
+    window.initAddItemDirtyGuard(() => {
+      const snap = getAddItemSnapshot();
+      return snap.name ? snap : { __emptyName: true, ...snap };
+    });
+  }
 }
 
 function closeAddNewItemModal() {
@@ -1364,49 +1572,122 @@ async function saveNewMenuItemFromModal() {
     updated_at: new Date().toISOString()
   };
 
+  let createdId = null;
   if (typeof supabaseClient !== 'undefined') {
-    const { error } = await supabaseClient.from('items').insert([payload]);
+    const { data, error } = await supabaseClient.from('items').insert([payload]).select();
     if (error) {
       alert('Failed to create item: ' + error.message);
       return;
     }
+    createdId = data?.[0]?.id || null;
   }
 
   closeAddNewItemModal();
-  await loadMenuFromSupabase();
+  await loadMenuFromSupabase(createdId, itemName);
+}
+
+function areAllSsotRowsFilled() {
+  const rows = Array.from(document.querySelectorAll('#ingredientStockTableBody tr'));
+  if (rows.length === 0) return true;
+  return rows.every(row => {
+    const name = (row.querySelector('.modal-ing-name')?.value || '').trim();
+    const qtyStr = (row.querySelector('.modal-bulk-qty')?.value || '').trim();
+    const costStr = (row.querySelector('.modal-bulk-cost')?.value || '').trim();
+    const qty = parseFloat(qtyStr);
+    const cost = parseFloat(costStr);
+    return Boolean(name) && !isNaN(qty) && qty > 0 && !isNaN(cost) && cost > 0;
+  });
+}
+
+function updateSsotAddButtonState() {
+  const addBtn = document.getElementById('ssotAddTopBtn');
+  if (!addBtn) return;
+  const allFilled = areAllSsotRowsFilled() && !isSavingStock;
+  addBtn.disabled = !allFilled;
+  addBtn.style.opacity = allFilled ? '1' : '0.45';
+  addBtn.style.cursor = allFilled ? 'pointer' : 'not-allowed';
+  addBtn.title = allFilled
+    ? 'Add another ingredient to SSOT stock'
+    : 'Fill all ingredient rows (name, bulk qty, and bulk cost) before adding another row';
+}
+
+function setStockModalSavingState(saving, statusText = '') {
+  isSavingStock = Boolean(saving);
+  const saveBtn = document.getElementById('saveAllStockBtn');
+  const cancelBtn = document.getElementById('ssotCancelBtn');
+  const closeBtn = document.getElementById('ssotCloseXBtn');
+  const statusEl = document.getElementById('ssotSaveStatus');
+
+  if (saveBtn) {
+    saveBtn.disabled = isSavingStock;
+    saveBtn.style.opacity = isSavingStock ? '0.6' : '1';
+    saveBtn.style.cursor = isSavingStock ? 'not-allowed' : 'pointer';
+    saveBtn.textContent = isSavingStock ? 'Saving...' : 'Save All Stock';
+  }
+  if (cancelBtn) cancelBtn.disabled = isSavingStock;
+  if (closeBtn) closeBtn.disabled = isSavingStock;
+  if (statusEl) statusEl.textContent = statusText || '';
+  updateSsotAddButtonState();
 }
 
 function initIngredientStockModal() {
   if (!canViewCostPricing || document.getElementById('ingredientStockModal')) return;
 
   const modalHtml = `
-    <div id="ingredientStockModal" style="display:none; position:fixed; top:0; left:0; width:100vw; height:100vh; background:rgba(0,0,0,0.85); backdrop-filter: blur(6px); z-index:9999; justify-content:center; align-items:center;">
-      <div style="background:#1f1917; width:94vw; height:92vh; max-width:1400px; border:1px solid #332924; border-radius:12px; padding:24px 32px; display:flex; flex-direction:column; color:#fff;">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; border-bottom:1px solid #332924; padding-bottom:12px;">
-          <h3 style="margin:0; font-size:1.2rem; font-weight:600; color:#c5a880;">📦 Manage Ingredients & Bulk Stock (SSOT)</h3>
-          <button onclick="closeIngredientStockModal()" style="background:none; border:none; font-size:1.6rem; cursor:pointer; color:#9b8a77;">&times;</button>
+    <div id="ingredientStockModal" style="display:none; position:fixed; top:0; left:0; width:100vw; height:100vh; background:rgba(0,0,0,0.85); backdrop-filter: blur(6px); z-index:1000000; justify-content:center; align-items:center; padding:18px; box-sizing:border-box;">
+      <div style="background:#2f2723; width:96vw; height:94vh; max-height:94vh; max-width:1460px; border:1px solid #52443b; border-radius:12px; padding:24px 32px; display:flex; flex-direction:column; color:#fff; box-shadow:0 24px 60px rgba(0,0,0,0.85);">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; border-bottom:1px solid #52443b; padding-bottom:12px; gap:12px; flex-wrap:wrap;">
+          <div>
+            <h3 style="margin:0; font-size:1.2rem; font-weight:600; color:#dcbf92;">📦 Manage Ingredients & Bulk Stock (SSOT)</h3>
+            <div id="ssotModalSubtitle" style="font-size:0.8rem; color:#c2b4a2; margin-top:4px;">Single source of truth for ingredient bulk quantity and cost across all recipes.</div>
+          </div>
+          <div style="display:flex; align-items:center; gap:12px;">
+            <button type="button" id="ssotAddTopBtn" onclick="addSsotStockRow()" style="padding:7px 14px; background:#382f2a; color:#dcbf92; border:1px dashed #cfa96d; border-radius:4px; cursor:pointer; font-weight:600; font-size:0.82rem;">+ Add Ingredient</button>
+            <button type="button" id="ssotCloseXBtn" onclick="closeIngredientStockModal()" style="background:none; border:none; font-size:1.6rem; cursor:pointer; color:#c2b4a2;">&times;</button>
+          </div>
         </div>
-        <div style="overflow-y:auto; flex:1; margin-bottom:16px; padding-right:4px;">
+        <div id="ssotTableScrollContainer" style="overflow-y:auto; flex:1; margin-bottom:16px; padding-right:4px;">
           <table style="width:100%; border-collapse:collapse; font-size:0.85rem;">
             <thead>
-              <tr style="background:#2d2420; color:#9b8a77; text-align:left;">
-                <th style="padding:12px 14px; border-bottom:2px solid #332924; width:35%;">Ingredient Name</th>
-                <th style="padding:12px 14px; border-bottom:2px solid #332924; width:25%;">Bulk Qty (gm/ml/pc)</th>
-                <th style="padding:12px 14px; border-bottom:2px solid #332924; width:25%;">Bulk Cost (₹)</th>
-                <th style="padding:12px 14px; border-bottom:2px solid #332924; width:15%;">Action</th>
+              <tr style="background:#433832; color:#c2b4a2; text-align:left;">
+                <th style="padding:12px 14px; border-bottom:2px solid #52443b; width:35%;">Ingredient Name</th>
+                <th style="padding:12px 14px; border-bottom:2px solid #52443b; width:25%;">Bulk Qty (gm/ml/pc)</th>
+                <th style="padding:12px 14px; border-bottom:2px solid #52443b; width:25%;">Bulk Cost (₹)</th>
+                <th style="padding:12px 14px; border-bottom:2px solid #52443b; width:15%;">Action</th>
               </tr>
             </thead>
             <tbody id="ingredientStockTableBody"></tbody>
           </table>
         </div>
-        <div style="display:flex; justify-content:flex-end; gap:12px; border-top:1px solid #332924; padding-top:12px;">
-          <button onclick="closeIngredientStockModal()" style="padding:8px 18px; background:#2d2420; color:#e6dfd5; border:1px solid #332924; border-radius:4px; cursor:pointer; font-size:0.85rem;">Cancel</button>
-          <button onclick="saveIngredientStockChanges()" style="padding:8px 20px; background:#a4783a; color:#140f0d; border:none; border-radius:4px; cursor:pointer; font-weight:700; font-size:0.85rem;">Save All Stock</button>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; border-top:1px solid #52443b; padding-top:12px; flex-wrap:wrap;">
+          <span id="ssotSaveStatus" style="font-size:0.82rem; color:#dcbf92;"></span>
+          <div style="display:flex; gap:12px;">
+            <button type="button" id="ssotCancelBtn" onclick="closeIngredientStockModal()" style="padding:8px 18px; background:#433832; color:#f6efe6; border:1px solid #52443b; border-radius:4px; cursor:pointer; font-size:0.85rem;">Cancel</button>
+            <button type="button" id="saveAllStockBtn" onclick="saveIngredientStockChanges()" style="padding:8px 20px; background:#cfa96d; color:#1f1917; border:none; border-radius:4px; cursor:pointer; font-weight:700; font-size:0.85rem;">Save All Stock</button>
+          </div>
         </div>
       </div>
     </div>
   `;
   document.body.insertAdjacentHTML('beforeend', modalHtml);
+}
+
+function addSsotStockRow(prefill = { name: '', bulk_qty: '', bulk_cost: '' }, focusName = true) {
+  if (!areAllSsotRowsFilled()) {
+    updateSsotAddButtonState();
+    return;
+  }
+  const tbody = document.getElementById('ingredientStockTableBody');
+  if (!tbody) return;
+  tbody.insertAdjacentHTML('beforeend', buildStockRowHtml(prefill, true));
+  updateSsotAddButtonState();
+  const lastRow = tbody.lastElementChild;
+  if (lastRow) {
+    lastRow.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    if (focusName) {
+      lastRow.querySelector('.modal-ing-name')?.focus();
+    }
+  }
 }
 
 function getModalCurrentStateString() {
@@ -1418,75 +1699,215 @@ function getModalCurrentStateString() {
   }).join('||');
 }
 
-function openIngredientStockModal() {
+function buildStockRowHtml(ing, isNewFocus = false) {
+  const highlightStyle = isNewFocus
+    ? 'background:rgba(207, 169, 109, 0.14); border-left:3px solid #dcbf92;'
+    : '';
+  return `
+    <tr style="${highlightStyle}">
+      <td style="padding:8px 14px; border-bottom:1px solid #52443b;">
+        <input type="text" class="modal-ing-name" data-original-name="${escapeHtml(ing.name)}" value="${escapeHtml(toCamelCase(ing.name))}" oninput="handleLiveCamelCase(this); updateSsotAddButtonState();" placeholder="Enter ingredient name" style="width:100%; padding:6px 10px; background:#1f1917; color:#fff; border:1px solid ${isNewFocus ? '#dcbf92' : '#52443b'}; border-radius:4px; font-size:0.85rem;">
+      </td>
+      <td style="padding:8px 14px; border-bottom:1px solid #52443b;">
+        <input type="number" class="modal-bulk-qty" value="${ing.bulk_qty || ''}" oninput="updateSsotAddButtonState();" placeholder="Enter bulk qty" style="width:100%; padding:6px 10px; background:#1f1917; color:#fff; border:1px solid ${isNewFocus ? '#dcbf92' : '#52443b'}; border-radius:4px; font-size:0.85rem;">
+      </td>
+      <td style="padding:8px 14px; border-bottom:1px solid #52443b;">
+        <input type="number" step="0.01" class="modal-bulk-cost" value="${ing.bulk_cost || ''}" oninput="updateSsotAddButtonState();" placeholder="Enter bulk cost (₹)" style="width:100%; padding:6px 10px; background:#1f1917; color:#fff; border:1px solid ${isNewFocus ? '#dcbf92' : '#52443b'}; border-radius:4px; font-size:0.85rem;">
+      </td>
+      <td style="padding:8px 14px; border-bottom:1px solid #52443b;">
+        <button type="button" onclick="if (confirm('Remove this ingredient?')) { this.closest('tr').remove(); updateSsotAddButtonState(); }" style="background:none; border:none; cursor:pointer; font-size:1rem; padding:4px;">🗑️</button>
+      </td>
+    </tr>
+  `;
+}
+
+function openIngredientStockModal(options = {}) {
   if (!canViewCostPricing) return;
   initIngredientStockModal();
   const tbody = document.getElementById('ingredientStockTableBody');
-  tbody.innerHTML = '';
+  const subtitle = document.getElementById('ssotModalSubtitle');
+  const statusEl = document.getElementById('ssotSaveStatus');
+  if (statusEl) statusEl.textContent = '';
+
+  const prefillLower = String(options.prefillIngredientName || '').trim().toLowerCase();
+  const rowsToRender = [];
+
+  if (prefillLower && !ingredientDatabase.some(i => i.name === prefillLower)) {
+    rowsToRender.push({ name: prefillLower, bulk_qty: '', bulk_cost: '', _isNew: true });
+    if (subtitle) {
+      subtitle.textContent = `New ingredient "${toCamelCase(prefillLower)}" detected — enter its Bulk Qty and Bulk Cost, or click "+ Add Ingredient" to add more.`;
+    }
+  } else if (subtitle) {
+    subtitle.textContent = 'Single source of truth for ingredient bulk quantity and cost across all recipes.';
+  }
 
   ingredientDatabase.forEach(ing => {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `
-      <td style="padding:8px 14px; border-bottom:1px solid #332924;">
-        <input type="text" class="modal-ing-name" data-original-name="${ing.name}" value="${toCamelCase(ing.name)}" oninput="handleLiveCamelCase(this)" style="width:100%; padding:6px 10px; background:#140f0d; color:#fff; border:1px solid #332924; border-radius:4px; font-size:0.85rem;">
-      </td>
-      <td style="padding:8px 14px; border-bottom:1px solid #332924;">
-        <input type="number" class="modal-bulk-qty" value="${ing.bulk_qty}" style="width:100%; padding:6px 10px; background:#140f0d; color:#fff; border:1px solid #332924; border-radius:4px; font-size:0.85rem;">
-      </td>
-      <td style="padding:8px 14px; border-bottom:1px solid #332924;">
-        <input type="number" step="0.01" class="modal-bulk-cost" value="${ing.bulk_cost}" style="width:100%; padding:6px 10px; background:#140f0d; color:#fff; border:1px solid #332924; border-radius:4px; font-size:0.85rem;">
-      </td>
-      <td style="padding:8px 14px; border-bottom:1px solid #332924;">
-        <button type="button" onclick="if (confirm('Remove this ingredient?')) this.closest('tr').remove()" style="background:none; border:none; cursor:pointer; font-size:1rem; padding:4px;">🗑️</button>
-      </td>
-    `;
-    tbody.appendChild(tr);
+    rowsToRender.push({ ...ing, _isNew: ing.name === prefillLower });
   });
 
+  if (rowsToRender.length === 0) {
+    rowsToRender.push({ name: '', bulk_qty: '', bulk_cost: '', _isNew: true });
+  }
+
+  tbody.innerHTML = rowsToRender.map(r => buildStockRowHtml(r, Boolean(r._isNew))).join('');
   modalInitialState = getModalCurrentStateString();
+  updateSsotAddButtonState();
   document.getElementById('ingredientStockModal').style.display = 'flex';
+
+  if (prefillLower) {
+    const firstQtyInput = tbody.querySelector('tr .modal-bulk-qty');
+    setTimeout(() => firstQtyInput?.focus(), 40);
+  }
 }
 
 function closeIngredientStockModal() {
+  if (isSavingStock) return;
   if (getModalCurrentStateString() !== modalInitialState && !confirm('Discard unsaved stock edits?')) return;
+
+  pendingSsotTargets.forEach(target => {
+    if (target?.inputElement && !ingredientDatabase.some(i => i.name === target.ingredientName)) {
+      target.inputElement.value = '';
+    }
+  });
+  pendingSsotTargets = [];
+
   const modal = document.getElementById('ingredientStockModal');
   if (modal) modal.style.display = 'none';
 }
 
+function syncCardsWithUpdatedStock(changedIngredientMap) {
+  if (!changedIngredientMap || changedIngredientMap.size === 0) return;
+
+  document.querySelectorAll('.cgs-cost-card').forEach(card => {
+    let cardTouched = false;
+    card.querySelectorAll('.ingredient-tbody tr').forEach(row => {
+      const ingName = (row.querySelector('.ing-name-input')?.value || '').trim().toLowerCase();
+      if (ingName && changedIngredientMap.has(ingName)) {
+        const rate = changedIngredientMap.get(ingName);
+        const bqInput = row.querySelector('.ing-bulk-qty');
+        const bcInput = row.querySelector('.ing-bulk-cost');
+        if (bqInput) bqInput.value = rate.bulk_qty;
+        if (bcInput) bcInput.value = rate.bulk_cost;
+        cardTouched = true;
+      }
+    });
+
+    if (cardTouched) {
+      updateCardVisuals(card);
+      const itemId = card.getAttribute('data-item-id');
+      const loadedMatch = allLoadedItems.find(i => i.id === itemId);
+      if (loadedMatch && typeof supabaseClient !== 'undefined') {
+        const pricing = computeCardPricing(card);
+        loadedMatch.total_cost = pricing.totalRecipeCost;
+        loadedMatch.base_price = pricing.basePrice;
+        loadedMatch.display_price = pricing.finalPrice;
+      }
+    }
+  });
+}
+
 async function saveIngredientStockChanges() {
-  if (!canViewCostPricing) return;
+  if (!canViewCostPricing || isSavingStock) return;
+
   const newIngredientDatabase = [];
-  const storedStocks = {};
+  const changedIngredientMap = new Map();
 
   document.querySelectorAll('#ingredientStockTableBody tr').forEach(row => {
     const newName = (row.querySelector('.modal-ing-name')?.value || '').trim().toLowerCase();
-    const bulk_qty = parseFloat(row.querySelector('.modal-bulk-qty')?.value) || 1;
+    const bulk_qty = parseFloat(row.querySelector('.modal-bulk-qty')?.value) || 0;
     const bulk_cost = parseFloat(row.querySelector('.modal-bulk-cost')?.value) || 0;
 
     if (newName) {
       newIngredientDatabase.push({ name: newName, bulk_qty, bulk_cost });
-      storedStocks[newName] = { bulk_qty, bulk_cost };
+      const prev = ingredientDatabase.find(i => i.name === newName);
+      if (
+        !prev ||
+        Number(prev.bulk_qty) !== bulk_qty ||
+        Number(prev.bulk_cost) !== bulk_cost ||
+        (bulk_qty > 0 && bulk_cost > 0)
+      ) {
+        if (bulk_qty > 0 && bulk_cost > 0) {
+          changedIngredientMap.set(newName, { name: newName, bulk_qty, bulk_cost });
+        }
+      }
     }
   });
 
-  if (typeof supabaseClient !== 'undefined') {
-    const currentNames = new Set(newIngredientDatabase.map(i => i.name));
-    for (const orig of ingredientDatabase) {
-      if (!currentNames.has(orig.name)) {
-        await supabaseClient.from('ingredients').delete().eq('name', orig.name);
+  setStockModalSavingState(true, 'Syncing ingredients with database...');
+
+  try {
+    if (typeof supabaseClient !== 'undefined') {
+      const currentNames = new Set(newIngredientDatabase.map(i => i.name));
+      const removedNames = ingredientDatabase
+        .filter(orig => !currentNames.has(orig.name))
+        .map(orig => orig.name);
+
+      if (removedNames.length > 0) {
+        const { error: delError } = await supabaseClient
+          .from('ingredients')
+          .delete()
+          .in('name', removedNames);
+        if (delError) throw delError;
+      }
+
+      if (newIngredientDatabase.length > 0) {
+        const nowIso = new Date().toISOString();
+        const rowsToUpsert = newIngredientDatabase.map(ing => ({
+          name: ing.name,
+          bulk_qty: ing.bulk_qty,
+          bulk_cost: ing.bulk_cost,
+          updated_at: nowIso
+        }));
+        const { error: upsertError } = await supabaseClient
+          .from('ingredients')
+          .upsert(rowsToUpsert, { onConflict: 'name' });
+        if (upsertError) throw upsertError;
+      }
+
+      if (changedIngredientMap.size > 0) {
+        setStockModalSavingState(true, 'Updating affected menu recipes...');
+        applyCascadeIngredientUpdatesToLoadedItems(null, changedIngredientMap);
+        const affectedNames = new Set(changedIngredientMap.keys());
+        const affectedItems = allLoadedItems.filter(item => {
+          let list = item?.ingredients_json;
+          if (typeof list === 'string') {
+            try { list = JSON.parse(list); } catch (_) { list = []; }
+          }
+          return Array.isArray(list) && list.some(ing => affectedNames.has(String(ing?.name || '').trim().toLowerCase()));
+        });
+        if (affectedItems.length > 0) {
+          await persistAffectedItemsToSupabase(affectedItems);
+        }
       }
     }
-    for (const ing of newIngredientDatabase) {
-      await supabaseClient.from('ingredients').upsert([{ name: ing.name }], { onConflict: 'name' });
-    }
-  }
 
-  ingredientDatabase = newIngredientDatabase;
-  localStorage.setItem('cgs_ingredient_stocks', JSON.stringify(storedStocks));
-  modalInitialState = getModalCurrentStateString();
-  closeIngredientStockModal();
-  loadMenuFromSupabase();
-  alert('Ingredients and bulk stock updated successfully!');
+    ingredientDatabase = newIngredientDatabase;
+    writeLocalStockMap(ingredientDatabase);
+    syncCardsWithUpdatedStock(changedIngredientMap);
+
+    if (pendingSsotTargets.length > 0) {
+      pendingSsotTargets.forEach(target => {
+        const { ingredientName, inputElement, row } = target;
+        const savedIng = ingredientDatabase.find(i => i.name === ingredientName);
+        if (savedIng && row) {
+          applySsotIngredientToRow(row, savedIng);
+          if (inputElement) markUnsaved(inputElement);
+        }
+      });
+      calculateAll();
+      pendingSsotTargets = [];
+    }
+
+    modalInitialState = getModalCurrentStateString();
+    setStockModalSavingState(false, '');
+    const modal = document.getElementById('ingredientStockModal');
+    if (modal) modal.style.display = 'none';
+    alert('Ingredients & SSOT stock updated in database successfully!');
+  } catch (err) {
+    console.error('Error saving ingredient stock:', err);
+    setStockModalSavingState(false, 'Error saving stock');
+    alert('Failed to save ingredient stock: ' + (err?.message || err));
+  }
 }
 
 function injectManageStockButton() {
@@ -1496,16 +1917,12 @@ function injectManageStockButton() {
     const btn = document.createElement('button');
     btn.id = 'manageStockBtn';
     btn.innerHTML = '📦 Manage Stock';
-    btn.onclick = openIngredientStockModal;
+    btn.onclick = () => openIngredientStockModal();
     searchBar.parentNode.appendChild(btn);
   }
 }
 
-async function loadMenuFromSupabase() {
-  await loadIngredientsMaster();
-  initIngredientStockModal();
-  injectManageStockButton();
-
+async function loadMenuFromSupabase(focusItemId = null, focusRecipeName = '') {
   if (typeof supabaseClient === 'undefined') {
     calculateAll();
     return;
@@ -1536,7 +1953,14 @@ async function loadMenuFromSupabase() {
     .order('sort_order', { foreignTable: 'categories', ascending: true })
     .order('sort_order', { ascending: true });
 
-  if (error || !items || items.length === 0) return;
+  if (error || !items) return;
+
+  allLoadedItems = items.slice();
+  await loadIngredientsMaster(allLoadedItems);
+  initIngredientStockModal();
+  injectManageStockButton();
+
+  if (items.length === 0) return;
 
   const container = document.getElementById('recipeContainer');
   container.innerHTML = '';
@@ -1565,8 +1989,6 @@ async function loadMenuFromSupabase() {
     return subA.localeCompare(subB);
   });
 
-  const staleSyncPromises = [];
-
   items.forEach(item => {
     const catObj = Array.isArray(item.categories) ? item.categories[0] : item.categories;
     const categoryName = catObj?.sub_category_name || catObj?.super_category || 'General';
@@ -1586,15 +2008,11 @@ async function loadMenuFromSupabase() {
     }
 
     const ingredientsRowsHtml = Array.isArray(ingredientsList)
-      ? ingredientsList.map(ing => {
-          const ingKey = String(ing.name || '').trim().toLowerCase();
-          const stockMatch = canViewCostPricing ? ingredientDatabase.find(dbIng => dbIng.name === ingKey) : null;
-          return buildIngredientRowHtml({
-            ...ing,
-            bulk_qty: stockMatch ? stockMatch.bulk_qty : ing.bulk_qty,
-            bulk_cost: stockMatch ? stockMatch.bulk_cost : ing.bulk_cost
-          }, 'disabled');
-        }).join('')
+      ? ingredientsList.map(ing => buildIngredientRowHtml({
+          ...ing,
+          bulk_qty: canViewCostPricing ? (ing.bulk_qty ?? '') : 0,
+          bulk_cost: canViewCostPricing ? (ing.bulk_cost ?? '') : 0
+        }, 'disabled')).join('')
       : '';
 
     const prepMethod = (item.prep_method && typeof item.prep_method === 'object') ? item.prep_method : {};
@@ -1604,6 +2022,7 @@ async function loadMenuFromSupabase() {
     card.setAttribute('data-recipe-name', item.name || '');
     card.setAttribute('data-category', categoryName);
     card.setAttribute('data-item-id', item.id || '');
+    if (item.category_id) card.setAttribute('data-category-id', item.category_id);
 
     const costHeadersHtml = canViewCostPricing ? `
       <th class="cost-only" style="width: 17%;">Bulk Qty (gm/ml/pc)</th>
@@ -1715,12 +2134,28 @@ async function loadMenuFromSupabase() {
 
     container.appendChild(card);
     updateCardVisuals(card);
-    staleSyncPromises.push(syncStaleZeroPricingToDb(card, item));
   });
 
   refreshWysiwygEditors(container);
   calculateAll();
-  await Promise.allSettled(staleSyncPromises);
+  updateGlobalUnsavedState();
+
+  if (focusItemId || focusRecipeName) {
+    highlightAndFocusRecipeCard(focusItemId, focusRecipeName);
+  }
+}
+
+function getDuplicateModalSnapshot(card) {
+  if (!card) return '';
+  const nameVal = (card.querySelector('.modal-recipe-name-input')?.value || '').trim();
+  const servingVal = (card.querySelector('.recipe-serving-size-input')?.value || '').trim();
+  const customMarginVal = (card.querySelector('.custom-margin-input')?.value || '').trim();
+  const editors = Array.from(card.querySelectorAll('.cgs-wysiwyg-editor')).map(el => el.innerHTML);
+  const ingRows = Array.from(card.querySelectorAll('.ingredient-tbody tr')).map(row => ({
+    name: (row.querySelector('.ing-name-input')?.value || '').trim(),
+    qty: (row.querySelector('.ing-serving-qty')?.value || '').trim()
+  }));
+  return JSON.stringify({ nameVal, servingVal, customMarginVal, editors, ingRows });
 }
 
 async function duplicateRecipe(btn) {
@@ -1743,7 +2178,7 @@ async function duplicateRecipe(btn) {
 
   const titleContainer = newCard.querySelector('.cgs-recipe-title');
   if (titleContainer) {
-    titleContainer.innerHTML = `<input type="text" class="modal-recipe-name-input" value="${escapeHtml(originalCopiedName)}" placeholder="ENTER RECIPE NAME..." style="background: #140f0d; border: 1px solid #ff6b6b; color: #fff; padding: 6px 10px; border-radius: 4px; font-size: 1rem; width: 100%; outline: none; text-transform: uppercase;" onblur="validateModalRecipeName(this)">`;
+    titleContainer.innerHTML = `<input type="text" class="modal-recipe-name-input" value="${escapeHtml(originalCopiedName)}" placeholder="ENTER RECIPE NAME..." style="background: #1f1917; border: 1px solid #ff8a80; color: #fff; padding: 6px 10px; border-radius: 4px; font-size: 1rem; width: 100%; outline: none; text-transform: uppercase;" oninput="validateModalRecipeName(this)" onblur="validateModalRecipeName(this)">`;
   }
   newCard.setAttribute('data-recipe-name', originalCopiedName);
   newCard.querySelectorAll('.row-del-btn').forEach(b => b.remove());
@@ -1755,15 +2190,25 @@ async function duplicateRecipe(btn) {
   if (cancelBtn) cancelBtn.style.display = 'none';
   if (uploadLabel) uploadLabel.style.display = 'block';
 
-  newCard.querySelectorAll('input:not(#menuSearch):not(#baseMarginInput):not(.hide-costs-print-chk)').forEach(input => {
+  newCard.querySelectorAll('input:not(#menuSearch):not(#baseMarginInput):not(.hide-costs-print-chk):not(.cgs-ssot-locked)').forEach(input => {
     input.disabled = false;
+  });
+  newCard.querySelectorAll('.cgs-ssot-locked').forEach(input => {
+    input.disabled = true;
+    input.title = 'Managed via 📦 Manage Ingredients & Bulk Stock (SSOT)';
   });
   newCard.querySelectorAll('.prep-fmt-btn, .prep-photo-btn, .prep-photo-clear-btn').forEach(b => { b.disabled = false; });
   newCard.querySelectorAll('.cgs-wysiwyg-editor').forEach(editor => {
     editor.setAttribute('contenteditable', 'true');
   });
 
-  newCard.addEventListener('input', () => updateCardVisuals(newCard));
+  const initialDupSnap = getDuplicateModalSnapshot(newCard);
+
+  newCard.addEventListener('input', () => {
+    updateCardVisuals(newCard);
+    const nameInp = newCard.querySelector('.modal-recipe-name-input');
+    if (nameInp) validateModalRecipeName(nameInp, initialDupSnap);
+  });
 
   const modalBody = document.getElementById('recipeModalBody');
   modalBody.innerHTML = '';
@@ -1772,7 +2217,17 @@ async function duplicateRecipe(btn) {
   refreshWysiwygEditors(newCard);
   updateCardVisuals(newCard);
   document.getElementById('recipeModal').style.display = 'flex';
-  validateModalRecipeName(newCard.querySelector('.modal-recipe-name-input'));
+
+  if (typeof window.initDuplicateRecipeDirtyGuard === 'function') {
+    window.initDuplicateRecipeDirtyGuard(() => {
+      const currentSnap = getDuplicateModalSnapshot(newCard);
+      const nameInp = newCard.querySelector('.modal-recipe-name-input');
+      const isValid = nameInp ? validateModalRecipeName(nameInp, initialDupSnap) : false;
+      return currentSnap !== initialDupSnap && isValid ? currentSnap : { __unchangedOrInvalid: true, currentSnap };
+    });
+  }
+
+  validateModalRecipeName(newCard.querySelector('.modal-recipe-name-input'), initialDupSnap);
 }
 
 async function deleteRecipe(btn) {
@@ -1782,6 +2237,7 @@ async function deleteRecipe(btn) {
   const itemId = card.getAttribute('data-item-id');
   if (!itemId || itemId.startsWith('temp_')) {
     card.remove();
+    updateGlobalUnsavedState();
     return;
   }
 
@@ -1799,28 +2255,29 @@ async function deleteRecipe(btn) {
 }
 
 function confirmCloseRecipeModal() {
-  if (!isRecipeSavedInModal && !confirm('Discard your changes?')) return;
   hideFloatingDropdown();
   document.getElementById('recipeModal').style.display = 'none';
   document.getElementById('recipeModalBody').innerHTML = '';
 }
 
-async function validateModalRecipeName(input) {
+function validateModalRecipeName(input, initialDupSnap = null) {
+  if (!input) return false;
   const newName = input.value.toUpperCase();
   if (input.value !== newName) input.value = newName;
 
+  const card = input.closest('.cgs-cost-card');
   const saveBtn = document.getElementById('modalSaveBtn');
-  if (!saveBtn) return;
 
   let hasError = false;
   let errorMessage = '';
+  const isDirty = initialDupSnap === null || (card && getDuplicateModalSnapshot(card) !== initialDupSnap);
 
   if (!newName.trim()) {
     hasError = true;
     errorMessage = 'Recipe name cannot be empty.';
-  } else if (newName === originalCopiedName) {
+  } else if (!isDirty) {
     hasError = true;
-    errorMessage = 'Please enter a unique recipe name.';
+    errorMessage = 'Make an edit to the duplicated recipe before saving.';
   } else {
     document.querySelectorAll('#recipeModalBody .ingredient-tbody tr').forEach(row => {
       const vals = [
@@ -1846,12 +2303,17 @@ async function validateModalRecipeName(input) {
     }
   }
 
-  input.style.borderColor = hasError ? '#ff6b6b' : '#7ac074';
+  input.style.borderColor = hasError ? '#ff8a80' : '#8fd18a';
   input.style.background = hasError ? 'rgba(255, 107, 107, 0.1)' : 'transparent';
-  saveBtn.disabled = hasError;
-  saveBtn.style.cursor = hasError ? 'not-allowed' : 'pointer';
-  saveBtn.style.opacity = hasError ? '0.4' : '1';
-  saveBtn.title = errorMessage || 'Click to save new recipe';
+
+  if (saveBtn) {
+    saveBtn.disabled = hasError;
+    saveBtn.style.cursor = hasError ? 'not-allowed' : 'pointer';
+    saveBtn.style.opacity = hasError ? '0.4' : '1';
+    saveBtn.title = errorMessage || 'Click to save new recipe';
+  }
+
+  return !hasError;
 }
 
 async function saveDuplicatedRecipeFromModal() {
@@ -1875,16 +2337,19 @@ async function saveDuplicatedRecipeFromModal() {
   payload.is_hidden = false;
   if (categoryId && categoryId.length > 15) payload.category_id = categoryId;
 
-  const { error } = await supabaseClient.from('items').insert([payload]);
+  const { data: insertedRows, error } = await supabaseClient.from('items').insert([payload]).select();
   if (error) {
     alert('Failed to save duplicated recipe: ' + error.message);
     return;
   }
 
+  const createdId = insertedRows?.[0]?.id || null;
   isRecipeSavedInModal = true;
+  hideFloatingDropdown();
+  document.getElementById('recipeModal').style.display = 'none';
+  document.getElementById('recipeModalBody').innerHTML = '';
+  await loadMenuFromSupabase(createdId, recipeName);
   alert('New recipe created and saved successfully!');
-  confirmCloseRecipeModal();
-  loadMenuFromSupabase();
 }
 
 async function waitForAuthenticatedSession(maxWaitMs = 2500) {
